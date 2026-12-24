@@ -36,6 +36,7 @@ jobs:
           toolchain: 1.90.0
           components: clippy, rustfmt
       - name: Merge
+        id: merge
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -49,10 +50,10 @@ jobs:
           cargo test --all-features --test soroban 2>&1 | tee /tmp/log | grep -E '^test .*FAILED|^test result|^error|panicked at' || true
           grep -Eq '^test result: ok\. [1-9]' /tmp/log || { tail -60 /tmp/log; exit 1; }
       - name: Unit tests
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
         run: cargo test --all-features --lib
       - name: Format and clippy
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --lib --bins -- -D warnings
