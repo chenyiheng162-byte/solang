@@ -6,6 +6,7 @@ mod array_args;
 mod array_bytes_strings;
 mod array_missing_entry;
 mod array_nested;
+mod array_pop_value;
 mod array_scalars;
 mod array_static;
 mod array_structs;
