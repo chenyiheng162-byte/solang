@@ -1,0 +1,59 @@
+# Runs only on the "verify-stack" branch of a fork. Not part of any pull request.
+name: Fork verification (all open pull requests together)
+on:
+  push:
+    branches: [verify-stack]
+permissions:
+  contents: read
+env:
+  OURS: 2214 2215 2216 2217 2218 2219 2229 2233 2234 2235 2236
+jobs:
+  stack:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: ours on main, ours: true, others: ''}
+          - {name: ours after 2195, ours: true, others: '2195'}
+          - {name: only 2195, ours: false, others: '2195'}
+          - {name: ours after the other overlapping ones, ours: true, others: '2213 2225 2209 2188 2230 2102 2089 2223 2107 2172'}
+          - {name: only the other overlapping ones, ours: false, others: '2213 2225 2209 2188 2230 2102 2089 2223 2107 2172'}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - name: Merge
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          command -v python3 || { apt-get update && apt-get install -y python3; }
+          .github/stack.sh ${{ matrix.others }} ${{ matrix.ours && env.OURS || '' }}
+      - name: Soroban tests
+        if: success()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --all-features --test soroban 2>&1 | tee /tmp/log | grep -E '^test .*FAILED|^test result|^error|panicked at' || true
+          grep -Eq '^test result: ok\. [1-9]' /tmp/log || { tail -60 /tmp/log; exit 1; }
+      - name: Unit tests
+        if: success() || failure()
+        run: cargo test --all-features --lib
+      - name: Format and clippy
+        if: success() || failure()
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --lib --bins -- -D warnings
+          cargo clippy -p solang --all-features --test soroban -- -D warnings
