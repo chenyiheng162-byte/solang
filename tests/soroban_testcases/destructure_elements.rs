@@ -18,6 +18,7 @@ const SRC: &str = r#"contract test {
     bytes bs;
     bytes1 b0;
     bytes1 b1;
+    string str;
 
     function pair() private pure returns (uint64, uint64) {
         return (5, 6);
@@ -118,6 +119,26 @@ const SRC: &str = r#"contract test {
         return b0 == 0x02 && b1 == 0x01 && l0 == 0x01 && l1 == 0x02;
     }
 
+    // A string literal has type bytesN until it is converted.
+    function string_literals() public returns (bool) {
+        (bs, str, x) = ("abc", "abcd", 1);
+        (bytes memory l, uint64 n) = ("xyz", 2);
+        return bs.length == 3 && bs[0] == 0x61 && bs[2] == 0x63 && str.length == 4
+            && x == 1 && l.length == 3 && l[2] == 0x7a && n == 2;
+    }
+
+    function empty_literals() public returns (bool) {
+        (bs, str) = ("abc", "abcd");
+        (bs, str) = ("", "");
+        return bs.length == 0 && str.length == 0;
+    }
+
+    function fixed_bytes_to_bytes() public returns (bool) {
+        bytes4 v = 0x01020304;
+        (bs, x) = (v, 1);
+        return bs.length == 4 && bs[0] == 0x01 && bs[3] == 0x04;
+    }
+
     function swap_memory_and_storage() public returns (bool) {
         uint64[2] memory a = [uint64(10), 20];
         m[1] = 30;
@@ -146,6 +167,9 @@ fn tuple_assignment_to_elements() {
         "memory_read_before_store",
         "swap_memory_and_storage",
         "storage_bytes_elements",
+        "string_literals",
+        "empty_literals",
+        "fixed_bytes_to_bytes",
     ] {
         let res = runtime.invoke_contract(addr, function, vec![]);
         assert!(bool::from_val(&runtime.env, &res), "{function}");
