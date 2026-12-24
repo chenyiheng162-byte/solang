@@ -1,0 +1,130 @@
+# Runs only on the "verify-z4" branch of a fork. Not part of either pull request.
+name: Fork verification (new, bare return)
+on:
+  push:
+    branches: [verify-z4]
+permissions:
+  contents: read
+env:
+  BASE: 71d06ceba67251d3b04d9e9d60d6795c02f675ff
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy, library without llvm
+        if: always()
+        run: cargo clippy --workspace --no-default-features --lib -- -D warnings
+      - name: Clippy, library and binary
+        if: always()
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Clippy, Soroban tests
+        if: always()
+        run: cargo clippy -p solang --all-features --test soroban -- -D warnings
+      - name: New tests
+        if: always()
+        run: cargo test --all-features --test soroban -- new_contract bare_return
+      - name: All Soroban tests
+        if: always()
+        run: cargo test --all-features --test soroban
+      # A few Solana and Polkadot tests already fail on 71d06ce, so compare the names.
+      - name: Other targets, same failures as unpatched upstream
+        if: always()
+        shell: bash
+        run: |
+          .github/suites.sh /tmp/fixes.txt
+          git checkout "$BASE" -- src
+          .github/suites.sh /tmp/upstream.txt
+          git checkout HEAD -- src
+          diff /tmp/upstream.txt /tmp/fixes.txt
+      - name: The new tests fail without the fixes
+        if: always()
+        shell: bash
+        run: |
+          git checkout "$BASE" -- src
+          for t in new_contract::new_contract_rejected new_contract::new_contract_with_arguments_rejected \
+            new_contract::new_contract_with_call_options_rejected new_contract::new_contract_in_state_variable_rejected \
+            bare_return::bare_return_with_unnamed bare_return::bare_return_with_named bare_return::bare_return_with_several; do
+            if cargo test --all-features --test soroban -- "$t"; then
+              echo "::error::$t passes on unpatched sources"; bad=1
+            fi
+          done
+          git checkout HEAD -- src
+          [ -z "${bad:-}" ]
+      - name: Output for the reproductions, before and after
+        if: always()
+        shell: bash
+        run: |
+          printf 'contract D {}\ncontract C {\n    function f() public {\n        new D();\n    }\n}\n' > /tmp/new.sol
+          printf 'contract Test {\n    function foo() public returns (uint64) {\n        return;\n    }\n}\n' > /tmp/bare.sol
+          for v in "$BASE" HEAD; do
+            git checkout "$v" -- src
+            cargo build --bin solang
+            for f in new bare; do
+              if [ "$v" = HEAD ]; then echo "== after $f.sol"; else echo "== before $f.sol"; fi
+              rc=0; target/debug/solang compile --target soroban -o /tmp/out "/tmp/$f.sol" > /tmp/log 2>&1 || rc=$?
+              head -c 3000 /tmp/log; echo; echo "== exit code $rc"
+            done
+          done
+
+  # The whole solc semantic suite, unpatched upstream against both fixes, on the same machine.
+  sorobench:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: solang
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: Islam-Imad/sorobench
+          ref: f44c1ee5f0786ccaf915689049ccd923a22ca220
+          path: sorobench
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: sorobench
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/solang"
+          git -C ../solang worktree add --detach ../solang-base "$BASE"
+          cp Cargo.toml ../Cargo.toml.orig
+          for variant in base fixes; do
+            dir=../solang; [ $variant = fixes ] || dir=../solang-base
+            sed -E -e "s#^solang = \\{ git = \"[^\"]+\", rev = \"[^\"]+\"#solang = { path = \"$dir\"#" \
+              -e "s#^solang-parser = \\{ git = \"[^\"]+\", rev = \"[^\"]+\"#solang-parser = { path = \"$dir/solang-parser\"#" ../Cargo.toml.orig > Cargo.toml
+            grep -q "path = \"$dir\"" Cargo.toml
+            cargo build --release
+            cp target/release/sorobench ../sorobench-$variant
+          done
+      - name: Run
+        working-directory: sorobench
+        env:
+          SOROBENCH_CORPUS: ${{ github.workspace }}/solang/testdata/solidity/test/libsolidity/semanticTests
+        run: |
+          for variant in base fixes; do
+            ../sorobench-$variant run-all
+            cp report/results.jsonl ../$variant.jsonl
+          done
+      - name: Compare with unpatched upstream
+        shell: bash
+        run: |
+          set -o pipefail
+          command -v python3 || { apt-get update && apt-get install -y python3; }
+          python3 solang/.github/compare-sorobench.py base.jsonl fixes.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
