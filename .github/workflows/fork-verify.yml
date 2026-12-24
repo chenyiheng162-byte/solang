@@ -1,0 +1,295 @@
+# Runs only on the "verify-w04" branch of a fork. Not part of any pull request.
+name: Fork verification (strength reduce, contract name)
+on:
+  push:
+    branches: [verify-w04]
+permissions:
+  contents: read
+env:
+  BASE: 71d06ceba67251d3b04d9e9d60d6795c02f675ff
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy, library without llvm
+        if: always()
+        run: cargo clippy --workspace --no-default-features --lib -- -D warnings
+      - name: Clippy, library and binary
+        if: always()
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Clippy, Soroban tests
+        if: always()
+        run: cargo clippy -p solang --all-features --test soroban -- -D warnings
+
+  unit:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Unit tests
+        if: always()
+        run: cargo test --all-features --lib
+
+  soroban:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: All Soroban tests
+        if: always()
+        run: cargo test --all-features --test soroban
+
+  # A few Solana and Polkadot tests already fail on 71d06ce, so compare the names.
+  others:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixes, upstream]
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Other targets
+        shell: bash
+        run: |
+          git checkout -q HEAD -- src tests
+          if [ "${{ matrix.variant }}" = upstream ]; then git checkout -q "$BASE" -- src; fi
+          .github/suites.sh /tmp/${{ matrix.variant }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: failing-${{ matrix.variant }}
+          path: /tmp/${{ matrix.variant }}.txt
+          if-no-files-found: error
+
+  others-compare:
+    needs: others
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: failing-*
+          merge-multiple: true
+      - name: Other targets, same failures as unpatched upstream
+        run: |
+          echo "failing with the fixes:"; cat fixes.txt
+          diff upstream.txt fixes.txt
+
+  without-fix:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: The new tests fail without the fixes
+        if: always()
+        shell: bash
+        run: |
+          git checkout -q HEAD -- src tests
+          git checkout -q "$BASE" -- src
+          for t in signed_multiply_chain::chained_compound_multiply_compiles signed_multiply_chain::signed_multiply_chain \
+            negative_multiply::multiply_negative_intermediate_result \
+            negative_multiply::multiply_after_signed_branch \
+            comparison_branches::multiply_after_branch_on_unknown_value \
+            contract_name_length::overly_long_contract_name_is_rejected; do
+            echo "== without the fix: $t"
+            cargo test --all-features --test soroban -- --exact "soroban_testcases::$t" > /tmp/log 2>&1 || true
+            grep -A4 'panicked at' /tmp/log | cut -c1-400 | head -12 || true
+            grep '^test result' /tmp/log || true
+            grep -Eq '^test result: FAILED. 0 passed; 1 failed' /tmp/log || { echo "::error::$t does not fail on unpatched sources"; bad=1; }
+          done
+          git checkout -q HEAD -- src
+          [ -z "${bad:-}" ]
+
+  repro:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # rational.sol is issue 2002. No fix for it here, this only shows if it still crashes.
+      - name: Output for the reproductions, before and after
+        if: always()
+        shell: bash
+        run: |
+          git checkout -q HEAD -- src tests
+          printf 'contract C {\n    function f(uint32 initial) public returns (int128) {\n        int128 value = initial;\n        value *= value *= initial;\n        return value;\n    }\n}\n' > /tmp/chain.sol
+          # the program as written in issue 2000
+          printf 'contract C {\n    int128 value;\n    constructor(uint32 initial) {\n        value *= value *= initial;\n    }\n}\n' > /tmp/issue2000.sol
+          n=$(printf 'a%.0s' $(seq 300)); echo "contract $n { }" > /tmp/name300.sol; echo "contract ${n:0:250} { }" > /tmp/name250.sol
+          printf 'contract Test {\n    function f() public returns (uint256[] memory) {\n        uint256[2] memory arr = [1, 2*2.5+1&1];\n        return arr;\n    }\n}\n' > /tmp/rational.sol
+          for v in "$BASE" HEAD; do
+            git checkout -q "$v" -- src
+            cargo build --bin solang
+            for f in chain issue2000 name300 name250 rational; do
+              if [ "$v" = HEAD ]; then echo "== after $f.sol"; else echo "== before $f.sol"; fi
+              rc=0; target/debug/solang compile --target soroban -o /tmp/out "/tmp/$f.sol" > /tmp/log 2>&1 || rc=$?
+              sed -E 's/a{40,}/aaa...aaa/g' /tmp/log | head -c 3000; echo; echo "== exit code $rc"
+            done
+          done
+
+  # Every pull request must also pass on its own, with the whole Soroban suite.
+  alone:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fix: signed_multiply_chain
+            sha: e83d65a109384797e5aafba816e299ce88b13693
+          - fix: negative_multiply
+            sha: 3d50c6fc53290c09291cc61d03c12f9db51cf44e
+          - fix: comparison_branches
+            sha: ff42c7dd21ed0e77eecba46f3bfd4d16acc2148d
+          - fix: contract_name_length
+            sha: d56db98fee798633a29a854df16176191f5762c0
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Each fix alone
+        shell: bash
+        env:
+          FIX: ${{ matrix.fix }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          rm -rf src tests
+          git checkout -q "$SHA" -- src tests
+          echo "== $FIX alone"
+          cargo test --all-features --lib strength_reduce || bad=1
+          cargo test --all-features --test soroban 2>&1 | tee /tmp/log || true
+          grep -Eq "^test soroban_testcases::$FIX::[a-z0-9_]+ .*ok$" /tmp/log || { echo "::error::the new tests of $FIX did not run"; bad=1; }
+          grep -Eq '^test result: ok\. [1-9]' /tmp/log || { echo "::error::$FIX fails"; bad=1; }
+          [ -z "${bad:-}" ]
+
+  # The whole solc semantic suite, unpatched upstream against all fixes, on the same machine.
+  sorobench:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: solang
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: Islam-Imad/sorobench
+          ref: f44c1ee5f0786ccaf915689049ccd923a22ca220
+          path: sorobench
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: sorobench
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/solang"
+          git -C ../solang worktree add --detach ../solang-base "$BASE"
+          cp Cargo.toml ../Cargo.toml.orig
+          for variant in base fixes; do
+            dir=../solang; [ $variant = fixes ] || dir=../solang-base
+            sed -E -e "s#^solang = \\{ git = \"[^\"]+\", rev = \"[^\"]+\"#solang = { path = \"$dir\"#" \
+              -e "s#^solang-parser = \\{ git = \"[^\"]+\", rev = \"[^\"]+\"#solang-parser = { path = \"$dir/solang-parser\"#" ../Cargo.toml.orig > Cargo.toml
+            grep -q "path = \"$dir\"" Cargo.toml
+            cargo build --release
+            cp target/release/sorobench ../sorobench-$variant
+          done
+      - name: Run
+        working-directory: sorobench
+        env:
+          SOROBENCH_CORPUS: ${{ github.workspace }}/solang/testdata/solidity/test/libsolidity/semanticTests
+        run: |
+          for variant in base fixes; do
+            ../sorobench-$variant run-all
+            cp report/results.jsonl ../$variant.jsonl
+          done
+      - name: Compare with unpatched upstream
+        shell: bash
+        run: |
+          set -o pipefail
+          command -v python3 || { apt-get update && apt-get install -y python3; }
+          python3 solang/.github/compare-sorobench.py base.jsonl fixes.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
