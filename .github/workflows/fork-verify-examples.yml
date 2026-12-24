@@ -1,0 +1,43 @@
+# Runs only on the "verify-examples" branch of a fork. Not part of either pull request.
+name: Fork verification (examples)
+on:
+  push:
+    branches: [verify-examples]
+permissions:
+  contents: read
+jobs:
+  examples:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Example tests
+        run: cargo test --all-features --test soroban -- example_subscription example_dutch_auction
+      - name: Clippy, Soroban tests
+        if: always()
+        run: cargo clippy -p solang --all-features --test soroban -- -D warnings
+      - name: Compile without warnings
+        if: always()
+        shell: bash
+        run: |
+          set -eo pipefail
+          for f in subscription dutch_auction; do
+            cargo run -q -- compile --target soroban "examples/soroban/$f.sol" -o "/tmp/$f" 2>&1 | tee "/tmp/$f.log"
+            if grep -qi "warning" "/tmp/$f.log"; then exit 1; fi
+            ls -l "/tmp/$f"
+          done
+      - name: All Soroban tests
+        if: always()
+        run: cargo test --all-features --test soroban
