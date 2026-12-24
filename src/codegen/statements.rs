@@ -1008,10 +1008,51 @@ fn destructure(
         ast::Expression::List { list, .. } => {
             let mut values = Vec::new();
 
-            for expr in list {
+            for (field, expr) in fields.iter().zip(list) {
                 let loc = expr.loc();
-                let expr = expression(expr, cfg, contract_no, Some(func), ns, vartab, opt, target);
-                let ty = expr.ty();
+                // Codegen of an element of storage bytes yields the byte itself, although the
+                // type of the element is a reference. It must not be loaded again.
+                let storage_byte = matches!(expr, ast::Expression::Subscript { array_ty, .. }
+                    if array_ty.is_storage_bytes());
+                // Read every value before the first store, so that
+                // `(a[0], a[1]) = (a[1], a[0])` swaps the elements.
+                let load = match (field, expr.ty()) {
+                    _ if storage_byte => None,
+                    // A local variable may be declared as a storage reference; anything else
+                    // on the left takes the value.
+                    (DestructureField::Expression(left), Type::StorageRef(_, ty))
+                        if !matches!(left, ast::Expression::Variable { .. }) =>
+                    {
+                        Some(ast::Expression::StorageLoad {
+                            loc,
+                            ty: *ty,
+                            expr: Box::new(expr.clone()),
+                        })
+                    }
+                    (_, Type::Ref(ty)) if !ty.is_fixed_reference_type(ns) => {
+                        Some(ast::Expression::Load {
+                            loc,
+                            ty: *ty,
+                            expr: Box::new(expr.clone()),
+                        })
+                    }
+                    _ => None,
+                };
+                let expr = expression(
+                    load.as_ref().unwrap_or(expr),
+                    cfg,
+                    contract_no,
+                    Some(func),
+                    ns,
+                    vartab,
+                    opt,
+                    target,
+                );
+                let ty = if storage_byte {
+                    expr.ty().deref_any().clone()
+                } else {
+                    expr.ty()
+                };
 
                 let res = vartab.temp_anonymous(&ty);
 
@@ -1056,7 +1097,14 @@ fn destructure(
                 );
             }
             DestructureField::Expression(left) => {
-                let expr = try_load_and_cast(&left.loc(), &right, &left.ty(), ns, cfg, vartab);
+                let left_ty = left.ty();
+                // The type of a state variable, array element or struct field is a reference to
+                // where it is stored. Cast to the type of the value, not to the reference.
+                let value_ty = match left {
+                    ast::Expression::Variable { .. } => &left_ty,
+                    _ => left_ty.deref_any(),
+                };
+                let expr = try_load_and_cast(&left.loc(), &right, value_ty, ns, cfg, vartab);
 
                 if should_remove_assignment(left, func, opt, ns) {
                     continue;
