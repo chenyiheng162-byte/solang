@@ -1,0 +1,19 @@
+diff --git a/src/codegen/expression.rs b/src/codegen/expression.rs
+index aea4ff12..1325dae1 100644
+--- a/src/codegen/expression.rs
++++ b/src/codegen/expression.rs
+@@ -883,6 +883,14 @@ pub fn expression(
+                     .unwrap();
+                     expression(&ast_expr, cfg, contract_no, func, ns, vartab, opt, target)
+                 }
++                Type::DynamicBytes | Type::String if ns.target != Target::Soroban => {
++                    Expression::StorageArrayLength {
++                        loc: *loc,
++                        ty: ty.clone(),
++                        array: Box::new(array),
++                        elem_ty: elem_ty.clone(),
++                    }
++                }
+                 Type::DynamicBytes => soroban_bytes_length(loc, array, cfg, vartab, ns),
+                 Type::String => soroban_strings_length(loc, array, cfg, vartab, ns),
+                 Type::Array(_, dim) => match dim.last().unwrap() {
