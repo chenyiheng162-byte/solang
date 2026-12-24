@@ -1,0 +1,101 @@
+# Runs only on the "verify" branch of a fork. Not part of either pull request.
+name: Fork verification
+on:
+  push:
+    branches: [verify]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy, library without llvm
+        if: always()
+        run: cargo clippy --workspace --no-default-features --lib -- -D warnings
+      - name: Clippy, library and binary
+        if: always()
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Clippy, Soroban tests
+        if: always()
+        run: cargo clippy -p solang --all-features --test soroban -- -D warnings
+      - name: New tests
+        if: always()
+        run: cargo test --all-features --test soroban -- destructure_elements format_address
+      - name: All Soroban tests
+        if: always()
+        run: cargo test --all-features --test soroban
+      - name: Codegen, Solana and Polkadot tests
+        if: always()
+        run: cargo test --all-features --test codegen --test solana --test polkadot --no-fail-fast
+      - name: The new tests fail without the fixes
+        if: always()
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch --depth 1 https://github.com/hyperledger-solang/solang 71d06ceba67251d3b04d9e9d60d6795c02f675ff
+          git checkout FETCH_HEAD -- src
+          if cargo test --all-features --test soroban -- destructure_elements format_address; then
+            echo "expected failures on unpatched sources"; exit 1
+          fi
+
+  # Whole solc semantic suite, compared with the report that sorobench published for the same
+  # Solang commit without the fixes. "with-2195" also merges the open pull request #2195.
+  sorobench:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixes, with-2195]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: solang
+          submodules: recursive
+          fetch-depth: 0
+      - if: matrix.variant == 'with-2195'
+        working-directory: solang
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/solang"
+          git config --global user.name ci && git config --global user.email ci@example.invalid
+          git fetch https://github.com/hyperledger-solang/solang pull/2195/head
+          git merge --no-edit FETCH_HEAD
+      - uses: actions/checkout@v4
+        with:
+          repository: Islam-Imad/sorobench
+          ref: f44c1ee5f0786ccaf915689049ccd923a22ca220
+          path: sorobench
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: sorobench
+        run: |
+          cp report/results.jsonl ../before.jsonl
+          sed -i -E 's#^solang = \{ git = "[^"]+", rev = "[^"]+"#solang = { path = "../solang"#' Cargo.toml
+          sed -i -E 's#^solang-parser = \{ git = "[^"]+", rev = "[^"]+"#solang-parser = { path = "../solang/solang-parser"#' Cargo.toml
+          grep -q 'path = "../solang"' Cargo.toml
+          cargo build --release
+      - name: Run
+        working-directory: sorobench
+        env:
+          SOROBENCH_CORPUS: ${{ github.workspace }}/solang/testdata/solidity/test/libsolidity/semanticTests
+        run: ./target/release/sorobench run-all
+      - name: Compare with the published report
+        shell: bash
+        run: |
+          set -o pipefail
+          command -v python3 || { apt-get update && apt-get install -y python3; }
+          python3 solang/.github/compare-sorobench.py before.jsonl sorobench/report/results.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
