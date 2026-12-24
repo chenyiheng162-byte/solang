@@ -66,6 +66,7 @@ mod print;
 mod range_checks;
 mod selectors;
 mod sha256;
+mod shift_amounts;
 mod small_ints;
 mod storage;
 mod storage_array;
