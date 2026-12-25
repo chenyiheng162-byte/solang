@@ -1,0 +1,184 @@
+# Runs only on the "verify-2216b" branch of a fork. Not part of any pull request.
+name: "Fork verification (missing mapping entry, pop value)"
+on:
+  push:
+    branches: [verify-2216b]
+permissions:
+  contents: read
+env:
+  BASE: d75ab51ad9aa0b5ee3217fc16dfb32c1f5c3c310
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy, library without llvm
+        if: always()
+        run: cargo clippy --workspace --no-default-features --lib -- -D warnings
+      - name: Clippy, library and binary
+        if: always()
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Clippy, Soroban tests
+        if: always()
+        run: cargo clippy -p solang --all-features --test soroban -- -D warnings
+
+  unit:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Unit tests
+        if: always()
+        run: cargo test --all-features --lib
+
+  soroban:
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: All Soroban tests
+        if: always()
+        run: cargo test --all-features --test soroban
+
+  # A few Solana and Polkadot tests already fail on main, so compare the names.
+  # Upstream runs with its own tests.
+  others:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixes, upstream]
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: clippy, rustfmt
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Other targets
+        shell: bash
+        run: |
+          git checkout -q HEAD -- src tests
+          if [ "${{ matrix.variant }}" = upstream ]; then rm -rf src tests; git checkout -q "$BASE" -- src tests; fi
+          .github/suites.sh /tmp/${{ matrix.variant }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: failing-${{ matrix.variant }}
+          path: /tmp/${{ matrix.variant }}.txt
+          if-no-files-found: error
+
+  others-compare:
+    needs: others
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: failing-*
+          merge-multiple: true
+      - name: Other targets, same failures as unpatched upstream
+        run: |
+          echo "failing with the fixes:"; cat fixes.txt
+          diff upstream.txt fixes.txt
+
+  # The whole solc semantic suite, unpatched upstream against each fix alone, on the same machine.
+  sorobench:
+    name: sorobench-${{ matrix.fix }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fix: tuple_elements
+            sha: 2b29f2269145d05b09ad5af629e223aaf8fd2c44
+    runs-on: ubuntu-latest
+    container: ghcr.io/hyperledger/solang-llvm:ci-7
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: solang
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: Islam-Imad/sorobench
+          ref: f44c1ee5f0786ccaf915689049ccd923a22ca220
+          path: sorobench
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: sorobench
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/solang"
+          git -C ../solang worktree add --detach ../solang-base "$BASE"
+          git -C ../solang worktree add --detach ../solang-fix "${{ matrix.sha }}"
+          cp Cargo.toml ../Cargo.toml.orig
+          for variant in base fixes; do
+            dir=../solang-fix; [ $variant = fixes ] || dir=../solang-base
+            sed -E -e "s#^solang = \\{ git = \"[^\"]+\", rev = \"[^\"]+\"#solang = { path = \"$dir\"#" \
+              -e "s#^solang-parser = \\{ git = \"[^\"]+\", rev = \"[^\"]+\"#solang-parser = { path = \"$dir/solang-parser\"#" ../Cargo.toml.orig > Cargo.toml
+            grep -q "path = \"$dir\"" Cargo.toml
+            cargo build --release
+            cp target/release/sorobench ../sorobench-$variant
+          done
+      - name: Run
+        working-directory: sorobench
+        env:
+          SOROBENCH_CORPUS: ${{ github.workspace }}/solang/testdata/solidity/test/libsolidity/semanticTests
+        run: |
+          for variant in base fixes; do
+            ../sorobench-$variant run-all
+            cp report/results.jsonl ../$variant.jsonl
+          done
+      - name: Compare with unpatched upstream
+        shell: bash
+        run: |
+          set -o pipefail
+          command -v python3 || { apt-get update && apt-get install -y python3; }
+          python3 solang/.github/compare-sorobench.py base.jsonl fixes.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
